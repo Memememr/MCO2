@@ -28,16 +28,16 @@ CREATE TABLE IF NOT EXISTS replication_log (
     origin_node       VARCHAR(10) NOT NULL,
     target_node       VARCHAR(10) NOT NULL,
     operation         ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
-    service_rtd_id    VARCHAR(50) NOT NULL,
-    stop_station_name VARCHAR(50) NOT NULL,
+    service_rdt_id    BIGINT NOT NULL,
+    stop_station_name VARCHAR(200) NOT NULL,
     old_value         JSON NULL,
     new_value         JSON NULL,
     status            ENUM('PENDING', 'APPLIED', 'FAILED') NOT NULL DEFAULT 'PENDING',
     retry_count       INT NOT NULL DEFAULT 0,
     created_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    last_attempted_at DATETIME(6) NULL,
-    INDEX idx_target_status (target_node, status, log_id).
-    INDEX idx_row (service_rdt_id, stop_station_name, log_id)
+    last_attempt_at DATETIME(6) NULL,
+    INDEX idx_target_status (target_node, status, log_id),
+    INDEX idx_row (service_rdt_id , stop_station_name, log_id)
     ) ENGINE=InnoDB
 """
 
@@ -46,17 +46,6 @@ EXPECTED_COLUMNS = {
     "service_rdt_id", "stop_station_name", "old_value", "new_value",
     "status", "retry_count", "created_at", "last_attempt_at",
 }
-
-def _status_one_node(conn: DBConnection, *, reset: bool) -> set[str]:
-  if reset:
-    conn.execute("DROP TABLE IF EXISTS replication_log")
-  conn.execute(REPLICATION_LOG_DDL)
-  conn.commit()
-
-  conn.execute("SHOW COLUMNS FROM replication_log")
-  cols = {row[0] for row in conn.fetchall()}
-  conn.commit()
-  return cols
 
 def _setup_one_node(conn: DBConnection, *, reset: bool) -> set[str]:
     """Creates (or recreates) the table on one node; returns the column names found."""
@@ -85,7 +74,7 @@ def create_log_tables(
       conn = factory(node_id)
       cols = _setup_one_node(conn, reset=reset)
 
-      missing = EXPECTED_COLUMNS = cols
+      missing = EXPECTED_COLUMNS - cols
       if missing:
         print(
           f"[{node_id}] table exists but missing columns: {sorted(missing)}. "

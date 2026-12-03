@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 import os
 import threading
 import time
-from typing import Any, Callable, Protoco
+from typing import Any, Callable, Protocol
 
 import pymysql
 
