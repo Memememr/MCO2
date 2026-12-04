@@ -24,26 +24,27 @@ from common import ALL_NODES, DBConnection, make_pymysql_factory
 REPLICATION_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS replication_log (
     log_id            BIGINT AUTO_INCREMENT PRIMARY KEY,
-    txn_id            VARCHAR(36) NOT NULL,
-    origin_node       VARCHAR(10) NOT NULL,
-    target_node       VARCHAR(10) NOT NULL,
-    operation         ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
-    service_rdt_id    BIGINT NOT NULL,
+    txn_id            VARCHAR(36)  NOT NULL,
+    origin_node       VARCHAR(10)  NOT NULL,
+    target_node       VARCHAR(10)  NOT NULL,
+    operation         ENUM('INSERT','UPDATE','DELETE') NOT NULL,
+    service_rdt_id    BIGINT       NOT NULL,
+    service_date      DATE         NOT NULL,
     stop_station_name VARCHAR(200) NOT NULL,
     old_value         JSON NULL,
     new_value         JSON NULL,
-    status            ENUM('PENDING', 'APPLIED', 'FAILED') NOT NULL DEFAULT 'PENDING',
+    status            ENUM('PENDING','APPLIED','FAILED') NOT NULL DEFAULT 'PENDING',
     retry_count       INT NOT NULL DEFAULT 0,
     created_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    last_attempt_at DATETIME(6) NULL,
+    last_attempt_at   DATETIME(6) NULL,
     INDEX idx_target_status (target_node, status, log_id),
-    INDEX idx_row (service_rdt_id , stop_station_name, log_id)
-    ) ENGINE=InnoDB
+    INDEX idx_row (service_rdt_id, service_date, stop_station_name, log_id)
+) ENGINE=InnoDB
 """
 
 EXPECTED_COLUMNS = {
     "log_id", "txn_id", "origin_node", "target_node", "operation",
-    "service_rdt_id", "stop_station_name", "old_value", "new_value",
+    "service_rdt_id", "service_date", "stop_station_name", "old_value", "new_value",
     "status", "retry_count", "created_at", "last_attempt_at",
 }
 

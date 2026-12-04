@@ -295,22 +295,36 @@ def apply_entry_to_target(
             pass
 
 def attempt_replication(
-        entry: LogEntry, 
-        conn_factory: Callable[[str], DBConnection], 
-        tracker: InterleavingTracker,*,
-        tx_id:str | None = None, 
-        count_as_retry: bool =False, 
+    entry: LogEntry,
+    conn_factory: Callable[[str], DBConnection],
+    tracker: InterleavingTracker,
+    *,
+    tx_id: str | None = None,
+    count_as_retry: bool = False,
 ) -> bool:
-    """
-        First Replication Attempt: apply entry on target. update its status in origin
-        Returns True if target is changed.
-            success -> status APPLIED
-            failure -> status stays pending (retry_queue / recovery decide what to do next)
-
-            pass count_retry = True from retry worker / recovery so retry)_count goes up
-    """
     tx = tx_id or entry.txn_id
     detail = f"log_id={entry.log_id}"
+
+    try:
+        apply_entry_to_target(entry, conn_factory)
+    except Exception as exc:
+        tracker.record(tx, entry.target_node, "REPLICATE_FAIL", f"{detail}, {type(exc).__name__}: {exc}")
+        try:
+            mark_entry(conn_factory, entry, "PENDING", count_retry=count_as_retry)
+        except Exception:
+            pass
+        return False
+
+    tracker.record(tx, entry.target_node, "REPLICATE_OK", detail)
+    try:
+        mark_entry(conn_factory, entry, "APPLIED", count_retry=count_as_retry)
+        tracker.record(tx, entry.origin_node, "LOG_APPLIED", detail)
+    except Exception as exc:
+        tracker.record(
+            tx, entry.origin_node, "REPLICATE_FAIL",
+            f"{detail}, applied on target but could not mark log: {type(exc).__name__}",
+        )
+    return True
 
 # --------------------------------------------------------------------------- #
 # Main Entry Point
@@ -357,7 +371,7 @@ def write_with_replication(
         
         conn.execute(
             """
-            SELECT service_rdt_i, service_date, stop_station_name,
+            SELECT service_rdt_id, service_date, stop_station_name,
                 stop_arrival_delay, completely_cancelled
             FROM train_services
             WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
@@ -381,7 +395,7 @@ def write_with_replication(
 
         conn.execute(
             """
-            UPDATE train_serices
+            UPDATE train_services
                 SET stop_arrival_delay = %s
             WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
             """,
