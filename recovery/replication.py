@@ -50,7 +50,7 @@ class LogEntry:
     new_value: dict[str, Any] | None
     retry_count: int = 0
 
-dataclass
+@dataclass
 class WriteResult:
     """What the caller (the web app) gets back from write_with_replication."""
     success: bool                 
@@ -73,6 +73,16 @@ def counterpart_node(origin_node: str, service_date: str, cutoff_date: str) -> s
       - origin is the owning frag -> Node 1
     Raises ValueError if a fragment is asked to take a row it doesn't own.
     """
+    owner = get_owning_fragment_node(str(service_date), cutoff_date)
+    if origin_node == CENTRAL_NODE:
+        return owner
+    if origin_node == owner:
+        return CENTRAL_NODE
+    raise ValueError(
+        f"{origin_node} does not own service_date {service_date} "
+        f"(cutoff {cutoff_date}); the owning fragment is {owner}."
+    )
+
 
 # --------------------------------------------------------------------------- #
 # Log helpers
@@ -124,6 +134,165 @@ def write_log_entry(
     )
     conn.execute("SELECT LAST_INSERT_ID()")
     return int(conn.fetchall()[0][0])
+def mark_entry(
+    conn_factory: Callable[[str], DBConnection],
+    entry: LogEntry,
+    status: str,
+    *,
+    count_retry: bool = False,
+) -> None:
+    """
+    Updates the entry's status (PENDING / APPLIED / FAILED) and last_attempt_at on the origin
+    node's log. With count_retry=True also increments retry_count. Raises if the origin node
+    can't be reached.
+    """
+    if status not in ("PENDING", "APPLIED", "FAILED"):
+        raise ValueError(f"Invalid status: {status}")
+
+    conn = conn_factory(entry.origin_node)
+    try:
+        conn.execute(
+            """
+            UPDATE replication_log
+               SET status = %s,
+                   last_attempt_at = NOW(6),
+                   retry_count = retry_count + %s
+             WHERE log_id = %s
+            """,
+            (status, 1 if count_retry else 0, entry.log_id),
+        )
+        conn.commit()
+        if count_retry:
+            entry.retry_count += 1
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def load_entries(
+    conn_factory: Callable[[str], DBConnection],
+    origin_node: str,
+    *,
+    statuses: tuple[str, ...] = ("PENDING",),
+    target_node: str | None = None,
+) -> list[LogEntry]:
+    """
+    Reads log entries from `origin_node`'s replication_log, oldest first (log_id order).
+    Used by retry_queue.py (reload after a crash) and recovery.py (find what a node missed).
+    """
+    placeholders = ", ".join(["%s"] * len(statuses))
+    sql = f"""
+        SELECT log_id, txn_id, origin_node, target_node, operation,
+               service_rdt_id, service_date, stop_station_name,
+               old_value, new_value, retry_count
+          FROM replication_log
+         WHERE status IN ({placeholders})
+    """
+    params: list[Any] = list(statuses)
+    if target_node is not None:
+        sql += " AND target_node = %s"
+        params.append(target_node)
+    sql += " ORDER BY log_id"
+
+    conn = conn_factory(origin_node)
+    try:
+        conn.execute(sql, tuple(params))
+        rows = conn.fetchall()
+        conn.commit()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    return [
+        LogEntry(
+            log_id=int(r[0]),
+            txn_id=r[1],
+            origin_node=r[2],
+            target_node=r[3],
+            operation=r[4],
+            service_rdt_id=int(r[5]),
+            service_date=str(r[6]),
+            stop_station_name=r[7],
+            old_value=_from_json(r[8]),
+            new_value=_from_json(r[9]),
+            retry_count=int(r[10]),
+        )
+        for r in rows
+    ]
+
+# --------------------------------------------------------------------------- #
+# Log entry to target node
+# --------------------------------------------------------------------------- #
+def apply_entry_to_target(
+    entry: LogEntry,
+    conn_factory: Callable[[str], DBConnection],
+) -> None:
+    """
+    Applies one logged UPDATE on entry.target_node. Idempotent: it sets the delay to the
+    logged value, so replaying the same entry twice leaves the same result.
+
+    Raises if the node is unreachable, if the row doesn't exist there, or if the value after
+    the update isn't the expected one. (MySQL reports 0 affected rows both for "already that
+    value" and "no such row", so the row is read back to tell them apart.)
+    """
+    if entry.operation != "UPDATE":
+        raise NotImplementedError(f"Only UPDATE replication is implemented, got {entry.operation}")
+    if not entry.new_value or "stop_arrival_delay" not in entry.new_value:
+        raise ValueError(f"log_id={entry.log_id}: new_value has no stop_arrival_delay")
+
+    new_delay = entry.new_value["stop_arrival_delay"]
+    key = (entry.service_rdt_id, entry.service_date, entry.stop_station_name)
+
+    conn = conn_factory(entry.target_node)
+    try:
+        conn.execute(
+            """
+            UPDATE train_services
+               SET stop_arrival_delay = %s
+             WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
+            """,
+            (new_delay, *key),
+        )
+        conn.execute(
+            """
+            SELECT stop_arrival_delay
+              FROM train_services
+             WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
+            """,
+            key,
+        )
+        rows = conn.fetchall()
+        if not rows:
+            raise LookupError(
+                f"row {key} not found on {entry.target_node} "
+                f"(wrong cutoff / row missing from this fragment?)"
+            )
+        if any(str(r[0]) != str(new_delay) for r in rows):
+            raise RuntimeError(
+                f"row {key} on {entry.target_node} has {[r[0] for r in rows]} "
+                f"after update, expected {new_delay}"
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 def attempt_replication(
         entry: LogEntry, 
@@ -173,7 +342,7 @@ def write_with_replication(
     tracker = tracker or InterleavingTracker()
     txn_id = txn_id or f"W_{uuid.uuid4().hex[:8]}"
     service_date = str(service_date)
-    # target_node = counterpart_node(origin_node, service_date, cutoff_date)
+    target_node = counterpart_node(origin_node, service_date, cutoff_date)
 
     key = (service_rdt_id, service_date, stop_station_name)
     conn: DBConnection | None =None
@@ -183,7 +352,7 @@ def write_with_replication(
     try:
         conn = conn_factory(origin_node)
         tracker.record(txn_id, origin_node, "CONNECT")
-        set_session_isolation(conn, "READ COMMITED")
+        set_session_isolation(conn, "READ COMMITTED")
         tracker.record(txn_id, origin_node, "START_TX")
         
         conn.execute(
@@ -203,8 +372,8 @@ def write_with_replication(
             tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", "row not found")
             return WriteResult(
                 success=False, txn_id=txn_id, origin_node=origin_node,
-                target_node = target_node, replicated = False
-                error = f"Row {key} not found on {origin node}.",
+                target_node = target_node, replicated = False,
+                error = f"Row {key} not found on {origin_node}.",
             )
 
         old_row = dict(zip(SCHEMA_COLUMNS, rows[0]))
@@ -245,7 +414,7 @@ def write_with_replication(
         tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", f"{type(exc).__name__}: {exc}")
         return WriteResult(
             success=False, txn_id=txn_id, origin_node=origin_node,
-            target_node=target_node, replicated=False,
+            target_node= target_node, replicated=False,
             error=f"Write failed on {origin_node}: {type(exc).__name__}: {exc}",
         )
     finally:
@@ -255,4 +424,19 @@ def write_with_replication(
             except Exception:
                 pass
 
-#Phase 2: 
+#Phase 2: Replicate
+    entry = LogEntry(
+        log_id=log_id, txn_id=txn_id, origin_node=origin_node, target_node=target_node,
+        operation="UPDATE", service_rdt_id=service_rdt_id, service_date=service_date,
+        stop_station_name=stop_station_name, old_value=old_row, new_value=new_row,
+    )
+    replicated = attempt_replication(entry, conn_factory, tracker, tx_id=txn_id)
+
+    if not replicated and retry_queue is not None:
+        retry_queue.enqueue(entry)
+        tracker.record(txn_id, target_node, "QUEUED", f"log_id={log_id}")
+
+    return WriteResult(
+        success=True, txn_id=txn_id, origin_node=origin_node,
+        target_node=target_node, replicated=replicated, log_id=log_id,
+    )
