@@ -237,23 +237,24 @@ def apply_entry_to_target(
     conn_factory: Callable[[str], DBConnection],
 ) -> None:
     """
-    Applies one logged UPDATE on entry.target_node. Idempotent: it sets the delay to the
-    logged value, so replaying the same entry twice leaves the same result.
-
-    Raises if the node is unreachable, if the row doesn't exist there, or if the value after
-    the update isn't the expected one. (MySQL reports 0 affected rows both for "already that
-    value" and "no such row", so the row is read back to tell them apart.)
+    Applies one logged INSERT or UPDATE on entry.target_node. Idempotent so
+    replaying the same entry leaves the target row in the expected state.
     """
-    if entry.operation != "UPDATE":
-        raise NotImplementedError(f"Only UPDATE replication is implemented, got {entry.operation}")
-    if not entry.new_value or "stop_arrival_delay" not in entry.new_value:
-        raise ValueError(f"log_id={entry.log_id}: new_value has no stop_arrival_delay")
-
-    new_delay = entry.new_value["stop_arrival_delay"]
-    key = (entry.service_rdt_id, entry.service_date, entry.stop_station_name)
-
     conn = conn_factory(entry.target_node)
     try:
+        if entry.operation == "INSERT":
+            _apply_insert_to_target(entry, conn)
+            conn.commit()
+            return
+
+        if entry.operation != "UPDATE":
+            raise NotImplementedError(f"Unsupported Operation: {entry.operation}")
+        if not entry.new_value or "stop_arrival_delay" not in entry.new_value:
+            raise ValueError(f"log_id={entry.log_id}: new_value has no stop_arrival_delay")
+
+        new_delay = entry.new_value["stop_arrival_delay"]
+        key = (entry.service_rdt_id, entry.service_date, entry.stop_station_name)
+
         conn.execute(
             """
             UPDATE train_services
@@ -294,6 +295,7 @@ def apply_entry_to_target(
         except Exception:
             pass
 
+
 def attempt_replication(
     entry: LogEntry,
     conn_factory: Callable[[str], DBConnection],
@@ -302,6 +304,90 @@ def attempt_replication(
     tx_id: str | None = None,
     count_as_retry: bool = False,
 ) -> bool:
+    """
+    Attempts to apply `entry` on `entry.target_node` and updates `replication_log`
+    on `entry.origin_node` (`APPLIED` on success, `PENDING` on failure).
+    """
+    tx = tx_id or entry.txn_id
+    detail = f"log_id={entry.log_id}"
+
+    try:
+        apply_entry_to_target(entry, conn_factory)
+    except Exception as exc:
+        tracker.record(tx, entry.target_node, "REPLICATE_FAIL", f"{detail}, {type(exc).__name__}: {exc}")
+        try:
+            mark_entry(conn_factory, entry, "PENDING", count_retry=count_as_retry)
+        except Exception:
+            pass
+        return False
+
+    tracker.record(tx, entry.target_node, "REPLICATE_OK", detail)
+    try:
+        mark_entry(conn_factory, entry, "APPLIED", count_retry=count_as_retry)
+        tracker.record(tx, entry.origin_node, "LOG_APPLIED", detail)
+    except Exception as exc:
+        tracker.record(
+            tx, entry.origin_node, "REPLICATE_FAIL",
+            f"{detail}, applied on target but could not mark log: {type(exc).__name__}",
+        )
+    return True
+
+def _apply_insert_to_target(entry: LogEntry, conn: DBConnection) -> None:
+    if not entry.new_value:
+        raise ValueError(f"log_id={entry.log_id}: INSERT entry has no new_value")
+
+    row_dict = {
+        "service_rdt_id": entry.new_value.get("service_rdt_id", entry.service_rdt_id),
+        "service_date": str(entry.new_value.get("service_date", entry.service_date)),
+        "stop_station_name": entry.new_value.get("stop_station_name", entry.stop_station_name),
+        "stop_arrival_delay": entry.new_value["stop_arrival_delay"],
+        "completely_cancelled": entry.new_value["completely_cancelled"],
+    }
+    key = (
+        row_dict["service_rdt_id"],
+        row_dict["service_date"],
+        row_dict["stop_station_name"],
+    )
+
+    cols_sql = ", ".join(SCHEMA_COLUMNS)
+    placeholders = ", ".join(["%s"] * len(SCHEMA_COLUMNS))
+    values = tuple(row_dict[col] for col in SCHEMA_COLUMNS)
+
+    # Idempotent insert: safe to replay if the row already exists on target_node.
+    conn.execute(
+        f"""
+        INSERT IGNORE INTO train_services ({cols_sql})
+        VALUES ({placeholders})
+        """,
+        values,
+    )
+    conn.execute(
+        """
+        SELECT stop_arrival_delay, completely_cancelled
+          FROM train_services
+         WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
+        """,
+        key,
+    )
+    rows = conn.fetchall()
+    if not rows:
+        raise LookupError(
+            f"row {key} missing after INSERT on {entry.target_node} "
+            f"(wrong cutoff / partition mismatch?)"
+        )
+
+def attempt_replication(
+    entry: LogEntry,
+    conn_factory: Callable[[str], DBConnection],
+    tracker: InterleavingTracker,
+    *,
+    tx_id: str | None = None,
+    count_as_retry: bool = False,
+) -> bool:
+    """
+    Attempts to apply `entry` on `entry.target_node` and updates `replication_log`
+    on `entry.origin_node` (`APPLIED` on success, `PENDING` on failure).
+    """
     tx = tx_id or entry.txn_id
     detail = f"log_id={entry.log_id}"
 
@@ -453,4 +539,124 @@ def write_with_replication(
     return WriteResult(
         success=True, txn_id=txn_id, origin_node=origin_node,
         target_node=target_node, replicated=replicated, log_id=log_id,
+    )
+
+def insert_with_replication(
+    conn_factory: Callable[[str], DBConnection],
+    *,
+    origin_node: str,
+    service_rdt_id: int,
+    service_date: str,
+    stop_station_name: str,
+    stop_arrival_delay: int = 0,
+    completely_cancelled: str = "False",
+    cutoff_date: str = DEFAULT_CUTOFF_DATE,
+    tracker: InterleavingTracker | None = None,
+    retry_queue: RetryQueue | None = None,
+    txn_id: str | None = None,
+) -> WriteResult:
+    """
+    Inserts a new train_services row on `origin_node` and replicates it to its
+    counterpart node (owning fragment <-> central node) with a PENDING log entry.
+    """
+    tracker = tracker or InterleavingTracker()
+    txn_id = txn_id or f"I_{uuid.uuid4().hex[:8]}"
+    service_date = str(service_date)
+    target_node = counterpart_node(origin_node, service_date, cutoff_date)
+
+    new_row: dict[str, Any] = {
+        "service_rdt_id": service_rdt_id,
+        "service_date": service_date,
+        "stop_station_name": stop_station_name,
+        "stop_arrival_delay": stop_arrival_delay,
+        "completely_cancelled": completely_cancelled,
+    }
+    cols_sql = ", ".join(SCHEMA_COLUMNS)
+    placeholders = ", ".join(["%s"] * len(SCHEMA_COLUMNS))
+    values = tuple(new_row[col] for col in SCHEMA_COLUMNS)
+
+    conn: DBConnection | None = None
+    try:
+        conn = conn_factory(origin_node)
+        tracker.record(txn_id, origin_node, "CONNECT")
+        set_session_isolation(conn, "READ COMMITTED")
+        tracker.record(txn_id, origin_node, "START_TX")
+
+        conn.execute(
+            f"""
+            INSERT INTO train_services ({cols_sql})
+            VALUES ({placeholders})
+            """,
+            values,
+        )
+        tracker.record(
+            txn_id,
+            origin_node,
+            "LOCAL_WRITE",
+            f"insert ({service_rdt_id}, {service_date}, {stop_station_name})",
+        )
+
+        log_id = write_log_entry(
+            conn,
+            txn_id=txn_id,
+            origin_node=origin_node,
+            target_node=target_node,
+            operation="INSERT",
+            service_rdt_id=service_rdt_id,
+            service_date=service_date,
+            stop_station_name=stop_station_name,
+            old_value=None,
+            new_value=new_row,
+        )
+
+        conn.commit()
+        tracker.record(txn_id, origin_node, "LOG_PENDING", f"log_id={log_id} -> {target_node}")
+        tracker.record(txn_id, origin_node, "COMMIT")
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", f"{type(exc).__name__}: {exc}")
+        return WriteResult(
+            success=False,
+            txn_id=txn_id,
+            origin_node=origin_node,
+            target_node=target_node,
+            replicated=False,
+            error=f"Insert failed on {origin_node}: {type(exc).__name__}: {exc}",
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    entry = LogEntry(
+        log_id=log_id,
+        txn_id=txn_id,
+        origin_node=origin_node,
+        target_node=target_node,
+        operation="INSERT",
+        service_rdt_id=service_rdt_id,
+        service_date=service_date,
+        stop_station_name=stop_station_name,
+        old_value=None,
+        new_value=new_row,
+    )
+    replicated = attempt_replication(entry, conn_factory, tracker, tx_id=txn_id)
+
+    if not replicated and retry_queue is not None:
+        retry_queue.enqueue(entry)
+        tracker.record(txn_id, target_node, "QUEUED", f"log_id={log_id}")
+
+    return WriteResult(
+        success=True,
+        txn_id=txn_id,
+        origin_node=origin_node,
+        target_node=target_node,
+        replicated=replicated,
+        log_id=log_id,
     )

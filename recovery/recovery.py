@@ -35,16 +35,6 @@ class RecoveryResult:
     failed: int = 0                # replay attempts that failed (node went down again, etc.)
     interrupted: bool = False      # recovery stopped before finishing
 
-@dataclass
-class RecoveryResult:
-    node_id: str
-    found: int = 0                 # missed entries found for this node
-    applied: int = 0               # replayed successfully
-    skipped_superseded: int = 0    # skipped: a newer update to the same row was already applied
-    failed: int = 0                # replay attempts that failed (node went down again, etc.)
-    interrupted: bool = False      # recovery stopped before finishing
-
-
 class RecoveryManager:
     """
     Monitors node health and replays missed writes onto nodes that come back.
@@ -160,13 +150,17 @@ class RecoveryManager:
 
     def _is_superseded(self, entry: LogEntry) -> bool:
         """True if a newer update to the same row + target is already APPLIED."""
+        if entry.operation != "UPDATE":
+            return False
+       
         conn = self._factory(entry.origin_node)
         try:
             conn.execute(
                 """
                 SELECT 1 FROM replication_log
                  WHERE target_node = %s AND service_rdt_id = %s AND service_date = %s
-                   AND stop_station_name = %s AND status = 'APPLIED' AND log_id > %s
+                   AND stop_station_name = %s AND operation = 'UPDATE'
+                   AND status = 'APPLIED' AND log_id > %s
                  LIMIT 1
                 """,
                 (entry.target_node, entry.service_rdt_id, entry.service_date,
