@@ -131,3 +131,113 @@ class RecoveryManager:
                         f"recovery error: {type(exc).__name__}: {exc}",
                     )
 
+# ------------------------------------------------------------------ #
+# Actual Recovery
+# ------------------------------------------------------------------ #
+
+    def _missed_entries(self, node: str) -> list[LogEntry]:
+        """PENDING / FAILED entries in the other nodes' logs that target `node`, oldest first."""
+        found: list[LogEntry] = []
+        for origin in self.nodes:
+            if origin == node:
+                continue
+            try:
+                entries = load_entries(
+                    self._factory, origin,
+                    statuses=("PENDING", "FAILED"), target_node = node,
+                )
+            except Exception:
+                continue
+
+            for e in entries:
+                if e.retry_count >= self.max_attempts:
+                    continue
+                if self._rq is not None and self._rq.holds(e.origin_node, e.log_id):
+                    continue   
+                found.append(e)
+        found.sort(key=lambda e: (e.origin_node, e.log_id))
+        return found
+
+    def _is_superseded(self, entry: LogEntry) -> bool:
+        """True if a newer update to the same row + target is already APPLIED."""
+        conn = self._factory(entry.origin_node)
+        try:
+            conn.execute(
+                """
+                SELECT 1 FROM replication_log
+                 WHERE target_node = %s AND service_rdt_id = %s AND service_date = %s
+                   AND stop_station_name = %s AND status = 'APPLIED' AND log_id > %s
+                 LIMIT 1
+                """,
+                (entry.target_node, entry.service_rdt_id, entry.service_date,
+                 entry.stop_station_name, entry.log_id),
+            )
+            rows = conn.fetchall()
+            conn.commit()
+            return bool(rows)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def recover_node(self, node: str) -> RecoveryResult:
+        """
+        Replays everything `node` missed, in log order. Safe to call from the monitor or
+        manually (a button / endpoint). Does nothing if the node is down or nothing was missed.
+        """
+        result = RecoveryResult(node_id=node)
+        rec_id = f"RECOVERY_{node}"
+
+        with self._recover_lock:
+            if not is_node_up(node, self._factory):
+                result.interrupted = True
+                return result
+
+            entries = self._missed_entries(node)
+            result.found = len(entries)
+            if not entries:
+                return result
+
+            self._tracker.record(rec_id, node, "RECOVERY_START", f"{len(entries)} missed write(s)")
+
+            for e in entries:
+                detail = (
+                    f"log_id={e.log_id} from {e.origin_node}, row "
+                    f"({e.service_rdt_id}, {e.service_date}, {e.stop_station_name})"
+                )
+
+                try:
+                    superseded = self._is_superseded(e)
+                except Exception:
+                    superseded = False
+
+                if superseded:
+                    self._tracker.record(rec_id, node, "RECOVERY_REPLAY",
+                                         f"{detail}, skipped: newer update already applied")
+                    try:
+                        mark_entry(self._factory, e, "APPLIED")
+                    except Exception:
+                        pass
+                    result.skipped_superseded += 1
+                    continue
+
+                self._tracker.record(rec_id, node, "RECOVERY_REPLAY", detail)
+                if attempt_replication(e, self._factory, self._tracker,
+                                       tx_id=rec_id, count_as_retry=True):
+                    result.applied += 1
+                else:
+                    result.failed += 1
+                    result.interrupted = True
+                    break   # node probably went down again; the rest stays PENDING
+
+            # The recovered node may itself still owe other nodes some writes.
+            if not result.interrupted and self._rq is not None:
+                self._rq.reload_pending((node,))
+
+            self._tracker.record(
+                rec_id, node, "RECOVERY_DONE",
+                f"applied={result.applied}, skipped={result.skipped_superseded}, "
+                f"failed={result.failed}" + (", interrupted" if result.interrupted else ""),
+            )
+        return result
