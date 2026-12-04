@@ -1,18 +1,22 @@
 """
 SEQUENCE OF EVENTS + LOGIC:
-1.) - Failed replications from replication.py are placed on a thread-safe in-memory queue.
-    - The queue is backed by the PENDING rows in replication_log, so entries are not lost if
-      the process crashes (they can be reloaded on startup).
+1.) - Failed replications from replication.py are placed on a thread-safe in-memory queue
+      (enqueue). The queue is backed by the PENDING rows in replication_log, so entries are
+      not lost if the process crashes: reload_pending() rebuilds the queue from the logs.
 
-2.) - A background worker thread takes entries off the queue and retries replicate() with
-      exponential backoff (e.g. 1s, 2s, 4s) up to a maximum retry count.
-    - Entries for the same service_rdt_id + station are retried in log order so an older
-      update is never applied after a newer one.
+2.) - A background worker thread retries each entry with exponential backoff
+      (base_delay, 2x, 4x, ... capped at max_delay) up to max_retries retries. The first
+      attempt already happened in write_with_replication, so retry #1 comes after base_delay.
+    - Entries for the same row + target are kept in log_id order: a newer update is never
+      applied before an older one, because only the oldest entry of each row is retried.
 
-3.) - On success: mark the entry APPLIED. On exhausting retries: mark it FAILED and leave it
-      for recovery.py to replay once the node is confirmed back up.
+3.) - On success: replication.attempt_replication marks the entry APPLIED.
+    - After max_retries failed retries: the entry (and every newer queued entry for the same
+      row) is marked FAILED and removed from the queue, so recovery.py can replay them in order
+      once the node is confirmed back up. Marking the newer ones FAILED too keeps recovery's
+      log_id-ordered replay correct: it can't replay an old value over a newer applied one.
 
-4.) - Every attempt is logged with the InterleavingTracker (RETRY, REPLICATE_OK / REPLICATE_FAIL,
+4.) - Every attempt is recorded with the InterleavingTracker (RETRY, REPLICATE_OK / REPLICATE_FAIL,
       LOG_APPLIED, LOG_FAILED).
 """
 
@@ -26,22 +30,23 @@ from typing import Callable
 from common import ALL_NODES, DBConnection, InterleavingTracker
 from replication import LogEntry, attempt_replication, load_entries, mark_entry
 
+
 @dataclass
 class _Item:
     entry: LogEntry
     attempts: int          
-    next_time: float       
+    next_time: float     
     in_flight: bool = False
+
 
 def _row_key(entry: LogEntry) -> tuple:
     """Entries with the same key must be applied in log_id order."""
     return (entry.target_node, entry.service_rdt_id, entry.service_date, entry.stop_station_name)
 
 
-
 class RetryQueue:
     """
-    Rretry failed replications. Matches replication.RetryQueue (has enqueue()).
+    Background retry of failed replications. Matches replication.RetryQueue (has enqueue()).
 
         rq = RetryQueue(conn_factory, tracker)
         rq.start()
@@ -66,15 +71,15 @@ class RetryQueue:
         self.max_delay = max_delay
 
         self._cond = threading.Condition()
-        self._rows: dict[tuple, list[_Item]] = {}     # row key -> items in log_id order
-        self._known: set[tuple[str, int]] = set()     # (origin_node, log_id) already queued
-        self._finalizing = 0                          # entries being marked FAILED right now
+        self._rows: dict[tuple, list[_Item]] = {}     
+        self._known: set[tuple[str, int]] = set()     
+        self._finalizing = 0                          
         self._stop = False
         self._thread: threading.Thread | None = None
 
-    # ------------------------------------------------------------------ #
-    # Public API
-    # ------------------------------------------------------------------ #
+# ------------------------------------------------------------------ #
+# Public API
+# ------------------------------------------------------------------ #
 
     def delay_for(self, attempt: int) -> float:
         """Backoff before retry number `attempt` (1-based): base, 2*base, 4*base, ... capped."""
@@ -132,6 +137,11 @@ class RetryQueue:
         if self._thread:
             self._thread.join(timeout)
 
+    def holds(self, origin_node: str, log_id: int) -> bool:
+        """True if this entry is currently queued for retry (recovery.py skips those)."""
+        with self._cond:
+            return (origin_node, log_id) in self._known
+
     def pending_count(self) -> int:
         with self._cond:
             return sum(len(v) for v in self._rows.values())
@@ -147,9 +157,9 @@ class RetryQueue:
                 self._cond.wait(timeout=min(remaining, 0.1))
             return True
 
-    # ------------------------------------------------------------------ #
-    # Worker
-    # ------------------------------------------------------------------ #
+# ------------------------------------------------------------------ #
+# Worker
+# ------------------------------------------------------------------ #
 
     def _pick(self) -> tuple[_Item | None, float | None]:
         """(Under lock) the oldest due entry of any row, or how long to wait for one."""
@@ -217,7 +227,7 @@ class RetryQueue:
                 self._rows.pop(key, None)
             self._cond.notify_all()
 
-        # Mark FAILED outside the lock (it talks to the database).
+        
         for it in to_fail:
             try:
                 mark_entry(self._factory, it.entry, "FAILED")
