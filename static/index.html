@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed Database Demo</title>
+  <style>
+    body { max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #172033; font: 16px system-ui, sans-serif; }
+    section { border: 1px solid #d6deea; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    label { display: inline-flex; flex-direction: column; gap: .35rem; margin: .4rem .8rem .4rem 0; }
+    input, select, button { font: inherit; padding: .55rem .7rem; }
+    button { border: 0; border-radius: 6px; background: #2458a6; color: white; cursor: pointer; margin: .25rem; }
+    .write-controls { display: flex; align-items: flex-end; gap: .75rem; flex-wrap: wrap; }
+    .write-controls label, .write-controls button { margin: 0; }
+    button.recover { background: #526078; }
+    button.failure { background: #a33232; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #health { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem 1.25rem; padding: .7rem; background: #f0f4fa; border-radius: 6px; }
+    .node-statuses { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; }
+    .node-status { display: inline-flex; align-items: center; gap: .4rem; font-weight: 600; }
+    .status-dot { width: .7rem; height: .7rem; border-radius: 50%; background: #8993a2; }
+    .node-status.is-up .status-dot { background: #198754; }
+    .node-status.is-down .status-dot { background: #dc3545; }
+    .health-message { color: #526078; }
+    pre { background: #101827; color: #e6edf7; border-radius: 8px; padding: 1rem; overflow: auto; min-height: 12rem; }
+    .hint { color: #526078; }
+  </style>
+</head>
+<body>
+  <h1>Distributed Database Demo</h1>
+  <p class="hint">Concurrency, replication, simulated failures, and recovery.</p>
+  <div id="health" aria-live="polite" aria-busy="true">
+    <strong id="app-label">App: checking…</strong>
+    <div class="node-statuses">
+      <span class="node-status" data-node="node1">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Node 1</span>
+        <span class="node-state">CHECKING</span>
+      </span>
+      <span class="node-status" data-node="node2">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Node 2</span>
+        <span class="node-state">CHECKING</span>
+      </span>
+      <span class="node-status" data-node="node3">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Node 3</span>
+        <span class="node-state">CHECKING</span>
+      </span>
+    </div>
+    <span id="health-message" class="health-message"></span>
+  </div>
+
+  <section>
+    <h2>Target row</h2>
+    <label>Service ID
+      <input id="service-id" required placeholder="service_rdt_id">
+    </label>
+    <label>New Arrival Delay
+      <input id="new-delay" type="number" value="123">
+    </label>
+  </section>
+
+  <section>
+    <h2>Concurrency cases</h2>
+    <button data-case="1">Case 1: concurrent reads</button>
+    <button data-case="2">Case 2: reader and writer</button>
+    <button data-case="3">Case 3: competing writers</button>
+  </section>
+
+  <section>
+    <h2>Failure and recovery cases</h2>
+    <p class="hint">Run each recovery action from the same app URL as its failure action.</p>
+    <button class="failure" data-failure="1">Case 1: fragment → central write fails</button>
+    <button class="recover" data-recovery="2">Case 2: central recovers</button>
+    <br>
+    <button class="failure" data-failure="3">Case 3: central → fragment write fails</button>
+    <button class="recover" data-recovery="4">Case 4: fragment recovers</button>
+  </section>
+
+  <section>
+    <h2>Normal replicated write</h2>
+    <div class="write-controls">
+      <label>Origin
+        <select id="origin-node">
+          <option value="">Owning fragment</option>
+          <option value="node1">Central node</option>
+        </select>
+      </label>
+      <button id="write-button">Update and replicate</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Results</h2>
+    <pre id="output">Choose an action to display its timeline and results.</pre>
+  </section>
+
+  <script>
+    const output = document.querySelector("#output");
+    const buttons = [...document.querySelectorAll("button")];
+
+    function requestBody() {
+      return {
+        service_rdt_id: document.querySelector("#service-id").value.trim(),
+        new_delay: Number(document.querySelector("#new-delay").value)
+      };
+    }
+
+    async function post(url, body) {
+      buttons.forEach(button => button.disabled = true);
+      output.textContent = "Running…";
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        const result = await response.json();
+        output.textContent = JSON.stringify(result, null, 2);
+        if (!response.ok) {
+          output.textContent = `HTTP ${response.status}\n${output.textContent}`;
+        }
+        await refreshHealth();
+      } catch (error) {
+        output.textContent = `Request failed: ${error}`;
+      } finally {
+        buttons.forEach(button => button.disabled = false);
+      }
+    }
+
+    document.querySelectorAll("[data-case]").forEach(button => {
+      button.addEventListener("click", () => {
+        post(`/api/concurrency/${button.dataset.case}`, {
+          service_rdt_id: requestBody().service_rdt_id
+        });
+      });
+    });
+
+    document.querySelectorAll("[data-failure]").forEach(button => {
+      button.addEventListener("click", () => {
+        post(`/api/failures/${button.dataset.failure}/start`, requestBody());
+      });
+    });
+
+    document.querySelectorAll("[data-recovery]").forEach(button => {
+      button.addEventListener("click", () => {
+        post(`/api/failures/${button.dataset.recovery}/recover`);
+      });
+    });
+
+    document.querySelector("#write-button").addEventListener("click", () => {
+      const body = requestBody();
+      const origin = document.querySelector("#origin-node").value;
+      if (origin) body.origin_node = origin;
+      post("/api/writes", body);
+    });
+
+    async function refreshHealth() {
+      const target = document.querySelector("#health");
+      const message = document.querySelector("#health-message");
+      try {
+        const response = await fetch("/api/health");
+        if (!response.ok) {
+          throw new Error(`Health check returned HTTP ${response.status}`);
+        }
+        const health = await response.json();
+        document.querySelector("#app-label").textContent = `App ${health.app_node_id}`;
+        for (const [node, up] of Object.entries(health.nodes)) {
+          const status = document.querySelector(`[data-node="${node}"]`);
+          if (!status) continue;
+          status.classList.toggle("is-up", up);
+          status.classList.toggle("is-down", !up);
+          status.querySelector(".node-state").textContent = up ? "UP" : "DOWN";
+        }
+        message.textContent = health.simulated_down.length
+          ? `Simulated down: ${health.simulated_down.join(", ")}`
+          : "";
+      } catch (error) {
+        document.querySelector("#app-label").textContent = "App status unavailable";
+        document.querySelectorAll(".node-status").forEach(status => {
+          status.classList.remove("is-up", "is-down");
+          status.querySelector(".node-state").textContent = "UNKNOWN";
+        });
+        message.textContent = `Health check failed: ${error}`;
+      } finally {
+        target.setAttribute("aria-busy", "false");
+      }
+    }
+
+    refreshHealth();
+  </script>
+</body>
+</html>
