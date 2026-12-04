@@ -1,6 +1,7 @@
 """
 SEQUENCE OF EVENTS + LOGIC:
-1.) - Accept a write request (UPDATE of stop_arrival_delay for a service_rdt_id + station).
+1.) - Accept a write request: an UPDATE of stop_arrival_delay for a service_rdt_id + service_date
+      + station row (write_with_replication), or an INSERT of a new row (insert_with_replication).
     - Determine the counterpart node: Node 1 <-> owning fragment (node2 or node3),
       using service_date vs. cutoff_date. Node 2 and Node 3 never replicate to each other.
 
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import threading
 import uuid
 from typing import Any, Callable, Protocol
 
@@ -33,6 +35,13 @@ from common import (
     get_owning_fragment_node,
     set_session_isolation,
 )
+
+
+# train_services has no primary key or unique index, so INSERT IGNORE / "duplicate key" tricks cannot
+# stop duplicate rows. Instead every insert does "does this row exist?" then "insert", and this lock
+# makes that check-then-insert atomic. (Limitation: it only protects against other threads in this
+# process, not against inserts coming from a different process.)
+_insert_lock = threading.Lock()
 
 
 @dataclass
@@ -243,8 +252,9 @@ def apply_entry_to_target(
     conn = conn_factory(entry.target_node)
     try:
         if entry.operation == "INSERT":
-            _apply_insert_to_target(entry, conn)
-            conn.commit()
+            with _insert_lock:   # the check-then-insert AND its commit must be one atomic step
+                _apply_insert_to_target(entry, conn)
+                conn.commit()
             return
 
         if entry.operation != "UPDATE":
@@ -296,42 +306,6 @@ def apply_entry_to_target(
             pass
 
 
-def attempt_replication(
-    entry: LogEntry,
-    conn_factory: Callable[[str], DBConnection],
-    tracker: InterleavingTracker,
-    *,
-    tx_id: str | None = None,
-    count_as_retry: bool = False,
-) -> bool:
-    """
-    Attempts to apply `entry` on `entry.target_node` and updates `replication_log`
-    on `entry.origin_node` (`APPLIED` on success, `PENDING` on failure).
-    """
-    tx = tx_id or entry.txn_id
-    detail = f"log_id={entry.log_id}"
-
-    try:
-        apply_entry_to_target(entry, conn_factory)
-    except Exception as exc:
-        tracker.record(tx, entry.target_node, "REPLICATE_FAIL", f"{detail}, {type(exc).__name__}: {exc}")
-        try:
-            mark_entry(conn_factory, entry, "PENDING", count_retry=count_as_retry)
-        except Exception:
-            pass
-        return False
-
-    tracker.record(tx, entry.target_node, "REPLICATE_OK", detail)
-    try:
-        mark_entry(conn_factory, entry, "APPLIED", count_retry=count_as_retry)
-        tracker.record(tx, entry.origin_node, "LOG_APPLIED", detail)
-    except Exception as exc:
-        tracker.record(
-            tx, entry.origin_node, "REPLICATE_FAIL",
-            f"{detail}, applied on target but could not mark log: {type(exc).__name__}",
-        )
-    return True
-
 def _apply_insert_to_target(entry: LogEntry, conn: DBConnection) -> None:
     if not entry.new_value:
         raise ValueError(f"log_id={entry.log_id}: INSERT entry has no new_value")
@@ -353,14 +327,24 @@ def _apply_insert_to_target(entry: LogEntry, conn: DBConnection) -> None:
     placeholders = ", ".join(["%s"] * len(SCHEMA_COLUMNS))
     values = tuple(row_dict[col] for col in SCHEMA_COLUMNS)
 
-    # Idempotent insert: safe to replay if the row already exists on target_node.
+    # Idempotent insert. The table has no unique key, so INSERT IGNORE would add a duplicate row on
+    # every replay. Check first and only insert if the row is not already on target_node. The caller
+    # holds _insert_lock and commits, so the check and the insert are atomic.
     conn.execute(
-        f"""
-        INSERT IGNORE INTO train_services ({cols_sql})
-        VALUES ({placeholders})
+        """
+        SELECT COUNT(*) FROM train_services
+         WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
         """,
-        values,
+        key,
     )
+    if int(conn.fetchall()[0][0]) == 0:
+        conn.execute(
+            f"""
+            INSERT INTO train_services ({cols_sql})
+            VALUES ({placeholders})
+            """,
+            values,
+        )
     conn.execute(
         """
         SELECT stop_arrival_delay, completely_cancelled
@@ -375,6 +359,7 @@ def _apply_insert_to_target(entry: LogEntry, conn: DBConnection) -> None:
             f"row {key} missing after INSERT on {entry.target_node} "
             f"(wrong cutoff / partition mismatch?)"
         )
+
 
 def attempt_replication(
     entry: LogEntry,
@@ -558,6 +543,7 @@ def insert_with_replication(
     """
     Inserts a new train_services row on `origin_node` and replicates it to its
     counterpart node (owning fragment <-> central node) with a PENDING log entry.
+    Returns success=False if the row already exists on the origin (no duplicate rows).
     """
     tracker = tracker or InterleavingTracker()
     txn_id = txn_id or f"I_{uuid.uuid4().hex[:8]}"
@@ -576,63 +562,83 @@ def insert_with_replication(
     values = tuple(new_row[col] for col in SCHEMA_COLUMNS)
 
     conn: DBConnection | None = None
-    try:
-        conn = conn_factory(origin_node)
-        tracker.record(txn_id, origin_node, "CONNECT")
-        set_session_isolation(conn, "READ COMMITTED")
-        tracker.record(txn_id, origin_node, "START_TX")
+    with _insert_lock:   # "does it exist?" + insert + commit must be atomic (no primary key)
+        try:
+            conn = conn_factory(origin_node)
+            tracker.record(txn_id, origin_node, "CONNECT")
+            set_session_isolation(conn, "READ COMMITTED")
+            tracker.record(txn_id, origin_node, "START_TX")
 
-        conn.execute(
-            f"""
-            INSERT INTO train_services ({cols_sql})
-            VALUES ({placeholders})
-            """,
-            values,
-        )
-        tracker.record(
-            txn_id,
-            origin_node,
-            "LOCAL_WRITE",
-            f"insert ({service_rdt_id}, {service_date}, {stop_station_name})",
-        )
-
-        log_id = write_log_entry(
-            conn,
-            txn_id=txn_id,
-            origin_node=origin_node,
-            target_node=target_node,
-            operation="INSERT",
-            service_rdt_id=service_rdt_id,
-            service_date=service_date,
-            stop_station_name=stop_station_name,
-            old_value=None,
-            new_value=new_row,
-        )
-
-        conn.commit()
-        tracker.record(txn_id, origin_node, "LOG_PENDING", f"log_id={log_id} -> {target_node}")
-        tracker.record(txn_id, origin_node, "COMMIT")
-    except Exception as exc:
-        if conn is not None:
-            try:
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM train_services
+                 WHERE service_rdt_id = %s AND service_date = %s AND stop_station_name = %s
+                """,
+                (service_rdt_id, service_date, stop_station_name),
+            )
+            if int(conn.fetchall()[0][0]) > 0:
                 conn.rollback()
-            except Exception:
-                pass
-        tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", f"{type(exc).__name__}: {exc}")
-        return WriteResult(
-            success=False,
-            txn_id=txn_id,
-            origin_node=origin_node,
-            target_node=target_node,
-            replicated=False,
-            error=f"Insert failed on {origin_node}: {type(exc).__name__}: {exc}",
-        )
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", "row already exists")
+                return WriteResult(
+                    success=False,
+                    txn_id=txn_id,
+                    origin_node=origin_node,
+                    target_node=target_node,
+                    replicated=False,
+                    error=f"Row ({service_rdt_id}, {service_date}, {stop_station_name}) already exists on {origin_node}.",
+                )
+
+            conn.execute(
+                f"""
+                INSERT INTO train_services ({cols_sql})
+                VALUES ({placeholders})
+                """,
+                values,
+            )
+            tracker.record(
+                txn_id,
+                origin_node,
+                "LOCAL_WRITE",
+                f"insert ({service_rdt_id}, {service_date}, {stop_station_name})",
+            )
+
+            log_id = write_log_entry(
+                conn,
+                txn_id=txn_id,
+                origin_node=origin_node,
+                target_node=target_node,
+                operation="INSERT",
+                service_rdt_id=service_rdt_id,
+                service_date=service_date,
+                stop_station_name=stop_station_name,
+                old_value=None,
+                new_value=new_row,
+            )
+
+            conn.commit()
+            tracker.record(txn_id, origin_node, "LOG_PENDING", f"log_id={log_id} -> {target_node}")
+            tracker.record(txn_id, origin_node, "COMMIT")
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            tracker.record(txn_id, origin_node, "ERROR_ROLLBACK", f"{type(exc).__name__}: {exc}")
+            return WriteResult(
+                success=False,
+                txn_id=txn_id,
+                origin_node=origin_node,
+                target_node=target_node,
+                replicated=False,
+                error=f"Insert failed on {origin_node}: {type(exc).__name__}: {exc}",
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     entry = LogEntry(
         log_id=log_id,
